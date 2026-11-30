@@ -189,7 +189,7 @@ ALINTEK USB-A HOST 口 ──USB-A/C 数据线──▶ 哈基米机 USB-C
 ### 构建与烧录
 
 ```bash
-# 1) 构建（ESP-IDF 6.1，P4 rev<3 配置）
+# 1) 构建（ESP-IDF v6.1.1，P4 rev<3 配置）
 powershell -File tools/build_firmware.ps1
 
 # 2) 烧写（通过 USB-Serial-JTAG，自动进下载模式）
@@ -324,4 +324,4 @@ TF 卡根目录：
 
 - 论文当前在 **IEEE Embedded Systems Letters** 审稿中；审稿期间不在公开仓库放论文正文/草稿；
 - 评测脚本与数据保留在 [`paper/`](paper/)（CE 脚本、prompt 集、测量 CSV/日志）；
-- 部署 artifact（模型、固件、分词器）见根目录与 [v0.2.1](https://github.com/KAYOYAK/hachimodock-minimind-esp32p4/releases/tag/v0.2.1)。
+- 部署 artifact（模型、固件、分词器）见根目录与 [v0.3.0](https://github.com/KAYOYAK/hachimodock-minimind-esp32p4/releases/tag/v0.3.0)。
