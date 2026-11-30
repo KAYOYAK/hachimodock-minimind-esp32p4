@@ -34,5 +34,3 @@ Full report: [`docs/MEASUREMENTS.md`](https://github.com/KAYOYAK/hachimodock-min
 - SW1 (button 1) triggers local generation; SW2/SW3 and joystick/knob stay device-local
 - UTF-8 sanitizing before JSON TX (byte-level BPE can emit invalid sequences)
 
-## Paper
-
