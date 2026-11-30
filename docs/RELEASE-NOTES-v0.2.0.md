@@ -1,6 +1,6 @@
 # v0.2.0 — measured, auditable ESP32-P4 deployment
 
-This release freezes the **self-trained** MiniMind-3 q3e4 image and the measurement state behind the IEEE ESL letter draft.
+This release freezes the **self-trained** MiniMind-3 q3e4 image and the measurement state of the v0.2.0 kernel.
 
 ## Model asset
 
@@ -36,4 +36,3 @@ Full report: [`docs/MEASUREMENTS.md`](https://github.com/KAYOYAK/hachimodock-min
 
 ## Paper
 
-IEEE Embedded Systems Letters draft (4 pages, local compile verified): [`paper/draft.pdf`](https://github.com/KAYOYAK/hachimodock-minimind-esp32p4/blob/main/paper/draft.pdf).
