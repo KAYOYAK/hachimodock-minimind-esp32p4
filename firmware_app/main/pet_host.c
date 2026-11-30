@@ -38,6 +38,16 @@ static volatile bool s_dirty = false;
 static cdc_acm_dev_hdl_t s_dev = NULL;
 static SemaphoreHandle_t s_lock = NULL;
 
+/* 静态分配：任务栈与互斥量在链接期就位，运行期不再向堆申请（S2/S3）。 */
+#define PET_USB_STACK   6144
+#define PET_LOOP_STACK 8192
+
+static StaticTask_t      s_usb_tcb;
+static StaticTask_t      s_loop_tcb;
+static StackType_t       s_usb_stack[PET_USB_STACK / sizeof(StackType_t)];
+static StackType_t       s_loop_stack[PET_LOOP_STACK / sizeof(StackType_t)];
+static StaticSemaphore_t s_lock_buf;
+
 static char s_state[24] = "waiting_user";
 static char s_status[24] = "idle";
 static char s_text[512] = "你好，我是 ALINTEK 板上的本地 AI";
@@ -123,10 +133,66 @@ static void ch343_raw_init(void) {
     plog("CH343 modem deassert: %s", esp_err_to_name(e2));
 }
 
+static void utf8_sanitize(const char *in, char *out, size_t cap) {
+    size_t o = 0;
+    const unsigned char *p = (const unsigned char *)in;
+    while (*p && o + 1 < cap) {
+        unsigned char c = *p;
+        int need;
+        if (c < 0x80) need = 1;
+        else if ((c & 0xE0) == 0xC0) need = 2;
+        else if ((c & 0xF0) == 0xE0) need = 3;
+        else if ((c & 0xF8) == 0xF0) need = 4;
+        else { out[o++] = '?'; p++; continue; }
+        int ok = 1;
+        for (int k = 1; k < need; k++) {
+            if ((p[k] & 0xC0) != 0x80) { ok = 0; break; }
+        }
+        if (!ok || o + (size_t)need > cap - 1) { out[o++] = '?'; p++; continue; }
+        memcpy(out + o, p, (size_t)need);
+        o += (size_t)need;
+        p += need;
+    }
+    out[o] = 0;
+}
+static void utf8_trim_local(char *s) {
+    size_t n = strlen(s);
+    if (n == 0) return;
+    size_t i = n;
+    while (i > 0 && (s[i - 1] & 0xC0) == 0x80) i--;
+    if (i == 0) { s[0] = 0; return; }
+    unsigned char lead = (unsigned char)s[i - 1];
+    size_t need = 1;
+    if ((lead & 0x80) == 0) need = 1;
+    else if ((lead & 0xE0) == 0xC0) need = 2;
+    else if ((lead & 0xF0) == 0xE0) need = 3;
+    else if ((lead & 0xF8) == 0xF0) need = 4;
+    if (n - (i - 1) < need) s[i - 1] = 0;
+}
+
+static bool utf8_valid_local(const char *s) {
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        size_t need;
+        if (*p < 0x80) { p++; continue; }
+        else if ((*p & 0xE0) == 0xC0) need = 2;
+        else if ((*p & 0xF0) == 0xE0) need = 3;
+        else if ((*p & 0xF8) == 0xF0) need = 4;
+        else return false;
+        for (size_t k = 1; k < need; k++) {
+            if ((p[k] & 0xC0) != 0x80) return false;
+        }
+        p += need;
+    }
+    return true;
+}
+
 static esp_err_t pet_tx(const char *s) {
     if (!s_open || !s_dev) return ESP_ERR_INVALID_STATE;
     plog("TX %u: %.180s", (unsigned)strlen(s), s);
-    return cdc_acm_host_data_tx_blocking(s_dev, (const uint8_t *)s, strlen(s), 1000);
+    esp_err_t e = cdc_acm_host_data_tx_blocking(s_dev, (const uint8_t *)s, strlen(s), 1000);
+    if (e != ESP_OK) plog("TX FAIL %s len=%u", esp_err_to_name(e), (unsigned)strlen(s));
+    return e;
 }
 
 /* ---------- RX JSONL parser ---------- */
@@ -244,6 +310,7 @@ static void host_loop_task(void *arg) {
                 snprintf(buf, sizeof(buf),
                          "{\"topic\":\"ack\",\"payload\":{\"desktopDeviceId\":\"alintek-p4-local\"}}\n");
                 pet_tx(buf);
+                vTaskDelay(pdMS_TO_TICKS(50));
                 s_ack_sent = true;
                 s_ready = true;
                 plog("ack sent, handshake complete");
@@ -253,30 +320,39 @@ static void host_loop_task(void *arg) {
                          "{\"topic\":\"system/heartbeat\",\"payload\":{\"requestId\":\"hb-%d\",\"ts\":%lld}}\n",
                          tick, (long long)(esp_timer_get_time() / 1000));
                 pet_tx(buf);
+                vTaskDelay(pdMS_TO_TICKS(50));
+
+                char state[24], status[24], text[512], text_esc[600], text_san[512];
+                xSemaphoreTake(s_lock, portMAX_DELAY);
+                str_copy(state, sizeof(state), s_state);
+                str_copy(status, sizeof(status), s_status);
+                str_copy(text, sizeof(text), s_text);
+                xSemaphoreGive(s_lock);
+                utf8_trim_local(text);
+                utf8_sanitize(text, text_san, sizeof(text_san));
+                json_escape(text_san, text_esc, sizeof(text_esc));
+
                 if (tick % 2 == 0) {
-                    char state[24], status[24], text[512], text_esc[600];
-                    xSemaphoreTake(s_lock, portMAX_DELAY);
-                    str_copy(state, sizeof(state), s_state);
-                    str_copy(status, sizeof(status), s_status);
-                    str_copy(text, sizeof(text), s_text);
-                    xSemaphoreGive(s_lock);
-                    json_escape(text, text_esc, sizeof(text_esc));
                     snprintf(buf, sizeof(buf),
                              "{\"topic\":\"session/current\",\"payload\":{\"agentId\":\"%s\",\"index\":0,\"count\":1,"
                              "\"activeSessionIds\":[\"%s\"],\"displayEnabled\":true,"
                              "\"sessions\":[{\"id\":\"%s\",\"title\":\"ALINTEK 本地 AI\",\"state\":\"%s\","
                              "\"transitionRevision\":%lld,\"terminalRemainingMs\":60000}]}}\n",
-                             AGENT_ID, SESSION_ID, SESSION_ID, state, (long long)(esp_timer_get_time() / 1000));
+                             AGENT_ID, SESSION_ID, SESSION_ID, state,
+                             (long long)(esp_timer_get_time() / 1000));
                     pet_tx(buf);
-                    if (s_dirty || tick % 6 == 0) {
-                        snprintf(buf, sizeof(buf),
-                                 "{\"topic\":\"speech/text\",\"payload\":{\"sessionId\":\"%s\","
-                                 "\"displayTitle\":\"ALINTEK 本地 AI\",\"displayContent\":\"%s\","
-                                 "\"status\":\"%s\",\"statusText\":\"%s\",\"tsMs\":%lld}}\n",
-                                 SESSION_ID, text_esc, state, status, (long long)(esp_timer_get_time() / 1000));
-                        pet_tx(buf);
-                        s_dirty = false;
-                    }
+                    vTaskDelay(pdMS_TO_TICKS(50));
+                }
+                if (s_dirty) {
+                    snprintf(buf, sizeof(buf),
+                             "{\"topic\":\"speech/text\",\"payload\":{\"sessionId\":\"%s\","
+                             "\"displayTitle\":\"ALINTEK 本地 AI\",\"displayContent\":\"%s\","
+                             "\"status\":\"%s\",\"statusText\":\"%s\",\"tsMs\":%lld}}\n",
+                             SESSION_ID, text_esc, state, status,
+                             (long long)(esp_timer_get_time() / 1000));
+                    pet_tx(buf);
+                    vTaskDelay(pdMS_TO_TICKS(50));
+                    s_dirty = false;
                 }
                 tick++;
             }
@@ -284,7 +360,6 @@ static void host_loop_task(void *arg) {
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
-
 void pet_host_set_logger(pet_log_fn fn) { s_log_fn = fn; }
 void pet_host_set_input_cb(pet_input_fn fn) { s_input_fn = fn; }
 bool pet_host_ready(void) { return s_ready; }
@@ -299,8 +374,10 @@ void pet_host_report(const char *state, const char *text, const char *status_tex
 }
 
 void pet_host_start(void) {
-    s_lock = xSemaphoreCreateMutex();
-    xTaskCreatePinnedToCore(usb_lib_task, "pet_usb", 6144, NULL, 4, NULL, 0);
-    xTaskCreatePinnedToCore(host_loop_task, "pet_loop", 12288, NULL, 3, NULL, 0);
+    s_lock = xSemaphoreCreateMutexStatic(&s_lock_buf);
+    xTaskCreateStaticPinnedToCore(usb_lib_task, "pet_usb", PET_USB_STACK, NULL, 4,
+                                  s_usb_stack, &s_usb_tcb, 0);
+    xTaskCreateStaticPinnedToCore(host_loop_task, "pet_loop", PET_LOOP_STACK, NULL, 3,
+                                  s_loop_stack, &s_loop_tcb, 0);
     plog("pet host started, waiting for USB device");
 }

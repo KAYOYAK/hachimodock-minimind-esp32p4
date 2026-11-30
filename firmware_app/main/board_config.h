@@ -17,6 +17,6 @@
 #define BOARD_MODEL_PATH    "/sdcard/model.kmcu"
 
 /* 推理上下文长度（KV cache token 数）；PSRAM 预算见 docs/MEMORY.md */
-#define BOARD_CTX_TOKENS    96
+#define BOARD_CTX_TOKENS    192  /* FP16 KV: 192 tokens at the same 2.36 MB as 96 FP32 */
 
 #endif /* BOARD_CONFIG_H */

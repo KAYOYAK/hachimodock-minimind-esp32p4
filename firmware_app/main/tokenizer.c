@@ -15,6 +15,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_heap_caps.h"
+
 #define TK_MAGIC 0x4b544d4d /* "MMTK" */
 #define TK_MAX_PIECE 1024
 
@@ -126,14 +128,27 @@ static uint32_t merge_lookup(uint32_t a, uint32_t b) {
 
 /* ---------------- public API ---------------- */
 
+/* 分词器表统一放 PSRAM：归属确定，不再依赖默认堆的分配策略（S4）。
+ * 分配失败时退回默认堆，行为与改动前一致。 */
+static void *tok_calloc(size_t n, size_t sz)
+{
+    void *p = heap_caps_calloc(n, sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return p ? p : calloc(n, sz);
+}
+
 int mm_tok_load(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) { fprintf(stderr, "[tok] open %s failed\n", path); return -1; }
+    /* 同 app_main 的模型加载：newlib 默认 ~1 KB 的 FILE 缓冲会把读取拆成小事务。
+     * 用一个 16 KB 内部缓冲，tokenizer.bin（151 KB）从 ~1.4 s 降到几十毫秒。 */
+    static char s_tok_buf[16 * 1024];
+    setvbuf(f, s_tok_buf, _IOFBF, sizeof(s_tok_buf));
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
     if (sz < 32) { fclose(f); return -1; }
-    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    uint8_t *buf = (uint8_t *)heap_caps_malloc((size_t)sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) { buf = (uint8_t *)malloc((size_t)sz); }
     if (!buf) { fclose(f); return -1; }
     if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); free(buf); return -1; }
     fclose(f);
@@ -156,12 +171,12 @@ int mm_tok_load(const char *path) {
     g.byte2id = (const uint32_t *)(buf + 20);
     g.byte2cp = (const uint32_t *)(buf + 20 + 1024);
 
-    g.vocab_off = (uint32_t *)calloc(V, sizeof(uint32_t));
-    g.vocab_len = (uint32_t *)calloc(V, sizeof(uint32_t));
-    g.mg_a = (uint32_t *)calloc(M ? M : 1, sizeof(uint32_t));
-    g.mg_b = (uint32_t *)calloc(M ? M : 1, sizeof(uint32_t));
-    g.mg_m = (uint32_t *)calloc(M ? M : 1, sizeof(uint32_t));
-    g.spec = (tk_special_t *)calloc(S ? S : 1, sizeof(tk_special_t));
+    g.vocab_off = (uint32_t *)tok_calloc(V, sizeof(uint32_t));
+    g.vocab_len = (uint32_t *)tok_calloc(V, sizeof(uint32_t));
+    g.mg_a = (uint32_t *)tok_calloc(M ? M : 1, sizeof(uint32_t));
+    g.mg_b = (uint32_t *)tok_calloc(M ? M : 1, sizeof(uint32_t));
+    g.mg_m = (uint32_t *)tok_calloc(M ? M : 1, sizeof(uint32_t));
+    g.spec = (tk_special_t *)tok_calloc(S ? S : 1, sizeof(tk_special_t));
     if (!g.vocab_off || !g.vocab_len || !g.mg_a || !g.mg_b || !g.mg_m || !g.spec) return -1;
 
     size_t off = 20 + 2048;
@@ -197,8 +212,8 @@ int mm_tok_load(const char *path) {
     g.hbits = 4;
     while ((1u << g.hbits) < 4 * (M ? M : 1)) g.hbits++;
     uint32_t hn = 1u << g.hbits;
-    g.hkey = (uint32_t *)calloc(hn, sizeof(uint32_t));
-    g.hval = (uint32_t *)calloc(hn, sizeof(uint32_t));
+    g.hkey = (uint32_t *)tok_calloc(hn, sizeof(uint32_t));
+    g.hval = (uint32_t *)tok_calloc(hn, sizeof(uint32_t));
     if (!g.hkey || !g.hval) return -1;
     for (uint32_t i = 0; i < M; i++) hash_put(g.mg_a[i], g.mg_b[i], i + 1);
 
@@ -213,8 +228,11 @@ int mm_tok_ready(void) { return g.ready; }
  * BPE then merges those char-tokens. Here the byte->token-id map is byte2id, so
  * we start from one token per byte (emoji/CJK included). */
 static int bpe_piece(const uint8_t *s, size_t n, int *ids, int max_ids) {
-    uint32_t *seq = (uint32_t *)malloc(sizeof(uint32_t) * (n + 1));
-    if (!seq) return -1;
+    /* D3：热路径不分配。预分词片受输入缓冲限制（≤512 token / ≤1024 字节），
+     * 用静态区代替原来的每次 malloc；超长则按分配失败处理。 */
+    static uint32_t s_seq[1024];
+    if (n + 1 > sizeof(s_seq) / sizeof(s_seq[0])) return -1;
+    uint32_t *seq = s_seq;
     for (size_t i = 0; i < n; i++) seq[i] = g.byte2id[s[i]];
     size_t nsym = n;
     while (nsym > 1) {
@@ -239,7 +257,7 @@ static int bpe_piece(const uint8_t *s, size_t n, int *ids, int max_ids) {
         if (out >= max_ids) break;
         ids[out++] = (int)seq[j];
     }
-    free(seq);
+    /* seq 是静态区，无需释放（D3：热路径零分配） */
     return out;
 }
 

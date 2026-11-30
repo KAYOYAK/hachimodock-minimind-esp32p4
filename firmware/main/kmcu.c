@@ -10,7 +10,70 @@
  * ================================================================ */
 #include "kmcu.h"
 
+/* ---- GEMV 计时钩子（仅测量构建开启：-DKM_BENCH） ---- */
+#ifdef KM_BENCH
+#include "esp_cpu.h"
+uint64_t g_km_gemv_cycles = 0;
+#define KM_BENCH_T0()  uint32_t _bench_t0 = (uint32_t)esp_cpu_get_cycle_count()
+#define KM_BENCH_ADD() do { g_km_gemv_cycles += (uint32_t)((uint32_t)esp_cpu_get_cycle_count() - _bench_t0); } while (0)
+#else
+#define KM_BENCH_T0()
+#define KM_BENCH_ADD()
+#endif
+
+/* ---- CE 探针（-DKM_CE_PROBE）：对 lm_head 全词表在线 logsumexp ---- */
+#ifdef KM_CE_PROBE
+int   g_ce_enable = 0;
+int   g_ce_target = 0;
+float g_ce_target_logit = 0.0f;
+float g_ce_max = -1e30f;
+float g_ce_lse = 0.0f;
+#define KM_CE_ACC(acc, vid) do {                                  \
+    float _a = (acc);                                             \
+    if (g_ce_enable) {                                            \
+        if (_a > g_ce_max) {                                      \
+            g_ce_lse = g_ce_lse * expf(g_ce_max - _a) + 1.0f;     \
+            g_ce_max = _a;                                        \
+        } else {                                                  \
+            g_ce_lse += expf(_a - g_ce_max);                      \
+        }                                                         \
+        if ((int)(vid) == g_ce_target) g_ce_target_logit = _a;    \
+    } } while (0)
+#else
+#define KM_CE_ACC(acc, vid) do { } while (0)
+#endif
+
 #include <math.h>
+
+#if defined(KM_PIE_GEMV)
+/* 来自 pie_dotprod.S（Apache-2.0，Espressif esp-dl 移植）：int8 权重 × int16 激活 -> int32 */
+extern int32_t pie_dotprod_s8s16(const int8_t *w, const int16_t *x, int shift, int n);
+
+/* 32 元素的内联版（省掉每块一次函数调用；与上面同一条指令序列）。
+ * 汇编写法要求地址/移位量落在固定寄存器上，所以用寄存器变量钉住 a0/a1/a2。 */
+static inline int32_t pie_dot32_inline(const int8_t *w, const int16_t *x)
+{
+    register const int8_t *pa0 asm("a0") = w;
+    register const int16_t *pa1 asm("a1") = x;
+    register int32_t zero asm("a2") = 0;
+    int32_t r;
+    __asm__ volatile(
+        "esp.zero.xacc\n\t"
+        "esp.vldext.s8.ip q0, q1, a0, 16\n\t"
+        "esp.vld.128.ip q2, a1, 16\n\t"
+        "esp.vld.128.ip q3, a1, 16\n\t"
+        "esp.vmulas.s16.xacc q0, q2\n\t"
+        "esp.vmulas.s16.xacc q1, q3\n\t"
+        "esp.vldext.s8.ip q0, q1, a0, 16\n\t"
+        "esp.vld.128.ip q2, a1, 16\n\t"
+        "esp.vld.128.ip q3, a1, 16\n\t"
+        "esp.vmulas.s16.xacc q0, q2\n\t"
+        "esp.vmulas.s16.xacc q1, q3\n\t"
+        "esp.srs.s.xacc %0, a2\n\t"
+        : "=r"(r) : "r"(pa0), "r"(pa1), "r"(zero) : "memory");
+    return r;
+}
+#endif
 #include <stdio.h>
 #include <string.h>
 #include <stdbool.h>
@@ -301,6 +364,110 @@ static int pk_blk_dot(const uint8_t *body, uint32_t bits, const int16_t *x) {
     return s;
 }
 
+/* 无符号量化权重（0..levels-1）的整数点积：Σ q_j * x_j（不含 offset）。 */
+static inline int pk_levels(uint32_t bits) {
+    return bits == 4 ? 8 : (bits == 3 ? 4 : 2);
+}
+/* 12 位查找表：一次出 4 个 3-bit 权重（写成 1 个 uint32）。
+ * 在 boot 期由 km_lut_init() 填好，避免双核同时懒初始化读到半成品。 */
+static uint32_t s_lut12[4096];
+static volatile int s_lut12_ready;
+
+void km_lut_init(void)
+{
+    if (s_lut12_ready) return;
+    for (int i = 0; i < 4096; i++)
+        s_lut12[i] = (uint32_t)((i & 7u) | (((i >> 3) & 7u) << 8) |
+                                (((i >> 6) & 7u) << 16) | (((i >> 9) & 7u) << 24));
+    s_lut12_ready = 1;
+}
+
+static inline int32_t pk_blk_raw(const uint8_t *body, uint32_t bits, const int16_t *__restrict x, int slot) {
+#if defined(KM_PIE_GEMV)
+    if (bits == 3) {
+        if (!s_lut12_ready) km_lut_init();
+        /* 解包成 int8（每 3 字节 = 2 次查表）后交给 PIE 做 32 元素点积 */
+        /* 每核一个解包缓冲：调用方与双核 worker 可能在不同核上并发调用。 */
+        static int8_t qbuf_all[2][32] __attribute__((aligned(16)));
+        int8_t *qbuf = qbuf_all[slot & 1];
+#if !defined(KM_PIE_NOUNPACK)
+        for (int g = 0; g < 4; g++) {
+            const uint8_t *c = body + g * 3;
+            uint32_t v = (uint32_t)c[0] | ((uint32_t)c[1] << 8) | ((uint32_t)c[2] << 16);
+            uint32_t *o = (uint32_t *)(qbuf + g * 8);
+            o[0] = s_lut12[v & 0xFFFu];
+            o[1] = s_lut12[(v >> 12) & 0xFFFu];
+        }
+#endif
+        return pie_dot32_inline(qbuf, x);
+    }
+#endif
+    int32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+    if (bits == 4) {
+        /* 16 bytes -> 32 nibbles in four independent accumulators. */
+        for (int j = 0; j < 8; j++) {
+            uint8_t b0 = body[2 * j];
+            uint8_t b1 = body[2 * j + 1];
+            a0 += (int)(b0 & 0x0F) * x[4 * j];
+            a1 += (int)(b0 >> 4)   * x[4 * j + 1];
+            a2 += (int)(b1 & 0x0F) * x[4 * j + 2];
+            a3 += (int)(b1 >> 4)   * x[4 * j + 3];
+        }
+    } else if (bits == 3) {
+        /* 12 bytes -> 32 3-bit fields, four independent accumulators. */
+        for (int g = 0; g < 4; g++) {
+            const uint8_t *__restrict c = body + g * 3;
+            uint32_t v = (uint32_t)c[0] | ((uint32_t)c[1] << 8) | ((uint32_t)c[2] << 16);
+            const int16_t *__restrict xg = x + g * 8;
+            a0 += (int)(v & 7u) * xg[0];
+            a1 += (int)((v >> 3) & 7u) * xg[1];
+            a2 += (int)((v >> 6) & 7u) * xg[2];
+            a3 += (int)((v >> 9) & 7u) * xg[3];
+            a0 += (int)((v >> 12) & 7u) * xg[4];
+            a1 += (int)((v >> 15) & 7u) * xg[5];
+            a2 += (int)((v >> 18) & 7u) * xg[6];
+            a3 += (int)((v >> 21) & 7u) * xg[7];
+        }
+    } else {
+        /* 8 bytes -> 32 2-bit fields. */
+        for (int j = 0; j < 8; j++) {
+            uint8_t b = body[j];
+            const int16_t *__restrict xb = x + 4 * j;
+            a0 += (int)(b & 3u) * xb[0];
+            a1 += (int)((b >> 2) & 3u) * xb[1];
+            a2 += (int)((b >> 4) & 3u) * xb[2];
+            a3 += (int)((b >> 6) & 3u) * xb[3];
+        }
+    }
+    return (a0 + a1) + (a2 + a3);
+}
+
+/* 已量化激活 + 预计算块和的单行点积（输出头热路径）。 */
+static float pk_dot_row_pre(const km_ft_t *ft, int n_cols, int row,
+                            const int16_t *xq, const int32_t *bsum, float sx) {
+    KM_BENCH_T0();  /* pk_dot_row_pre_instrumented */
+    const uint32_t bits = ft->pk_bits;
+    const int payload = pk_payload(bits);
+    const int nblk = (n_cols + 31) >> 5;
+    const int levels = pk_levels(bits);
+    const uint8_t *rp = ft->pk + (size_t)row * (size_t)nblk * (size_t)payload;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    int b = 0;
+    for (; b + 1 < nblk; b += 2) {
+        const uint8_t *blk0 = rp + (size_t)b * (size_t)payload;
+        const uint8_t *blk1 = blk0 + payload;
+        float d0 = pk_scale(blk0);
+        float d1 = pk_scale(blk1);
+        acc0 += d0 * (float)(pk_blk_raw(blk0 + 2, bits, xq + (b << 5), 0) - levels * bsum[b]);
+        acc1 += d1 * (float)(pk_blk_raw(blk1 + 2, bits, xq + ((b + 1) << 5), 0) - levels * bsum[b + 1]);
+    }
+    if (b < nblk) {
+        const uint8_t *blk = rp + (size_t)b * (size_t)payload;
+        acc0 += pk_scale(blk) * (float)(pk_blk_raw(blk + 2, bits, xq + (b << 5), 0) - levels * bsum[b]);
+    }
+    KM_BENCH_ADD();
+    return (acc0 + acc1) / sx;
+}
 /* 把打包权重第 row 行与 x 做点积（x 按全局 int16 量化，避免每权重浮点运算）。 */
 static void pk_quant_x(const float *x, int n, int16_t *xq, float *sx_out) {
     float xmax = 0.0f;
@@ -313,10 +480,272 @@ static void pk_quant_x(const float *x, int n, int16_t *xq, float *sx_out) {
     *sx_out = sx;
 }
 
+/* Slow baseline path: packed weights, per-weight float dequantization.
+ * This reproduces the pre-int16 build used for the 5,622 ms/token baseline. */
+#ifdef KM_SLOW_BASELINE
+static float pk_dot_row_float(const km_ft_t *ft, int n_cols, int row, const float *x) {
+    KM_BENCH_T0();
+    const uint32_t bits = ft->pk_bits;
+    const int payload = pk_payload(bits);
+    const int nblk = (n_cols + 31) >> 5;
+    const uint8_t *rp = ft->pk + (size_t)row * (size_t)nblk * (size_t)payload;
+    float acc = 0.0f;
+    for (int b = 0; b < nblk; b++) {
+        const uint8_t *blk = rp + (size_t)b * (size_t)payload;
+        float d = pk_scale(blk);
+        const uint8_t *body = blk + 2;
+        const int base = b << 5;
+        int cnt = n_cols - base;
+        if (cnt > 32) cnt = 32;
+        float s = 0.0f;
+        for (int j = 0; j < cnt; j++)
+            s += (float)pk_w(body, bits, j) * x[base + j];
+        acc += d * s;
+    }
+    KM_BENCH_ADD();
+    return acc;
+}
+#endif
+
+static void pk_rows_full(const km_ft_t *ft, int nblk, int payload, uint32_t bits,
+                         int levels, const int16_t *xq, const int32_t *bsum,
+                         float sx, int r0, int r1, float *y, int slot);
+#if defined(KM_PIE_PIPELINE)
+static void pk_rows_pie(const km_ft_t *ft, int nblk, int payload, int levels,
+                        const int16_t *xq, const int32_t *bsum, float sx,
+                        int r0, int r1, float *y, int slot);
+#endif
+
+static void pk_rows_dispatch(const km_ft_t *ft, int nblk, int payload, uint32_t bits,
+                            int levels, const int16_t *xq, const int32_t *bsum,
+                            float sx, int r0, int r1, float *y, int slot)
+{
+#if defined(KM_PIE_PIPELINE)
+    if (bits == 3 && esp_cpu_get_core_id() == 1) {
+        pk_rows_pie(ft, nblk, payload, levels, xq, bsum, sx, r0, r1, y, slot);
+        return;
+    }
+#endif
+    pk_rows_full(ft, nblk, payload, bits, levels, xq, bsum, sx, r0, r1, y, slot);
+}
+
 /* y[r] = dot(W[r,:], x)，W 为打包权重（整数点积，fp32 收尾）。 */
+/* ---------------- 软件流水（只在 core1 启用） ----------------
+ * PIE 的 xacc 是每核一个：core1 上只有调用方，独占累加器；
+ * core0 上还有双核 worker，两者会被抢占交错，所以 core0 走非流水路径。 */
+#if defined(KM_PIE_PIPELINE)
+static inline void pie_dot_start(const int8_t *w, const int16_t *x)
+{
+    register const int8_t *pa0 asm("a0") = w;
+    register const int16_t *pa1 asm("a1") = x;
+    __asm__ volatile(
+        "esp.zero.xacc\n\t"
+        "esp.vldext.s8.ip q0, q1, a0, 16\n\t"
+        "esp.vld.128.ip q2, a1, 16\n\t"
+        "esp.vld.128.ip q3, a1, 16\n\t"
+        "esp.vmulas.s16.xacc q0, q2\n\t"
+        "esp.vmulas.s16.xacc q1, q3\n\t"
+        "esp.vldext.s8.ip q0, q1, a0, 16\n\t"
+        "esp.vld.128.ip q2, a1, 16\n\t"
+        "esp.vld.128.ip q3, a1, 16\n\t"
+        "esp.vmulas.s16.xacc q0, q2\n\t"
+        "esp.vmulas.s16.xacc q1, q3\n\t"
+        : "+r"(pa0), "+r"(pa1) : : "memory");
+}
+
+static inline int32_t pie_dot_finish(void)
+{
+    register int32_t r asm("a3");
+    register int32_t zero asm("a2") = 0;
+    __asm__ volatile("esp.srs.s.xacc a3, a2\n\t" : : "r"(zero) : "a3", "memory");
+    return r;
+}
+
+static inline void pk_unpack_3bit(const uint8_t *body, int8_t *dst)
+{
+    for (int g = 0; g < 4; g++) {
+        const uint8_t *c = body + g * 3;
+        uint32_t v = (uint32_t)c[0] | ((uint32_t)c[1] << 8) | ((uint32_t)c[2] << 16);
+        uint32_t *o = (uint32_t *)(dst + g * 8);
+        o[0] = s_lut12[v & 0xFFFu];
+        o[1] = s_lut12[(v >> 12) & 0xFFFu];
+    }
+}
+
+static void pk_rows_pie(const km_ft_t *ft, int nblk, int payload, int levels,
+                        const int16_t *xq, const int32_t *bsum, float sx,
+                        int r0, int r1, float *y, int slot)
+{
+    static int8_t bufs[2][2][32] __attribute__((aligned(16)));
+    int8_t *buf0 = bufs[slot & 1][0];
+    int8_t *buf1 = bufs[slot & 1][1];
+
+    for (int r = r0; r < r1; r++) {
+        const uint8_t *rp = ft->pk + (size_t)r * (size_t)nblk * (size_t)payload;
+        float acc = 0.0f;
+        int prev = 0;
+        pk_unpack_3bit(rp + 2, buf0);
+        pie_dot_start(buf0, xq);
+        for (int b = 1; b < nblk; b++) {
+            int8_t *nb = (b & 1) ? buf1 : buf0;
+            pk_unpack_3bit(rp + (size_t)b * payload + 2, nb);
+            int32_t raw = pie_dot_finish();
+            const uint8_t *pb = rp + (size_t)prev * payload;
+            acc += pk_scale(pb) * (float)(raw - levels * bsum[prev]);
+            pie_dot_start(nb, xq + (b << 5));
+            prev = b;
+        }
+        int32_t raw = pie_dot_finish();
+        const uint8_t *pb = rp + (size_t)prev * payload;
+        acc += pk_scale(pb) * (float)(raw - levels * bsum[prev]);
+        y[r] = acc / sx;
+    }
+}
+#endif
+
+/* 打包权重的"整块行循环"，从 pk_gemv 抽出（数学与原实现逐字一致）。
+ * 抽出目的：双核时按行区间分半，两段各自调用本函数。 */
+static void pk_rows_full(const km_ft_t *ft, int nblk, int payload, uint32_t bits,
+                         int levels, const int16_t *xq, const int32_t *bsum,
+                         float sx, int r0, int r1, float *y, int slot)
+{
+    int r = r0;
+    for (; r + 1 < r1; r += 2) {
+        const uint8_t *rp0 = ft->pk + (size_t)r * (size_t)nblk * (size_t)payload;
+        const uint8_t *rp1 = rp0 + (size_t)nblk * (size_t)payload;
+        float a0 = 0.0f, a1 = 0.0f;
+        int b = 0;
+        for (; b + 1 < nblk; b += 2) {
+            const uint8_t *b00 = rp0 + (size_t)b * (size_t)payload;
+            const uint8_t *b01 = b00 + payload;
+            const uint8_t *b10 = rp1 + (size_t)b * (size_t)payload;
+            const uint8_t *b11 = b10 + payload;
+            a0 += pk_scale(b00) * (float)(pk_blk_raw(b00 + 2, bits, xq + (b << 5), slot) - levels * bsum[b]);
+            a0 += pk_scale(b01) * (float)(pk_blk_raw(b01 + 2, bits, xq + ((b + 1) << 5), slot) - levels * bsum[b + 1]);
+            a1 += pk_scale(b10) * (float)(pk_blk_raw(b10 + 2, bits, xq + (b << 5), slot) - levels * bsum[b]);
+            a1 += pk_scale(b11) * (float)(pk_blk_raw(b11 + 2, bits, xq + ((b + 1) << 5), slot) - levels * bsum[b + 1]);
+        }
+        if (b < nblk) {
+            const uint8_t *b00 = rp0 + (size_t)b * (size_t)payload;
+            const uint8_t *b10 = rp1 + (size_t)b * (size_t)payload;
+            a0 += pk_scale(b00) * (float)(pk_blk_raw(b00 + 2, bits, xq + (b << 5), slot) - levels * bsum[b]);
+            a1 += pk_scale(b10) * (float)(pk_blk_raw(b10 + 2, bits, xq + (b << 5), slot) - levels * bsum[b]);
+        }
+        y[r] = a0 / sx;
+        y[r + 1] = a1 / sx;
+    }
+    if (r < r1) {
+        const uint8_t *rp = ft->pk + (size_t)r * (size_t)nblk * (size_t)payload;
+        float acc = 0.0f;
+        for (int b = 0; b < nblk; b++) {
+            const uint8_t *blk = rp + (size_t)b * (size_t)payload;
+            acc += pk_scale(blk) * (float)(pk_blk_raw(blk + 2, bits, xq + (b << 5), slot) - levels * bsum[b]);
+        }
+        y[r] = acc / sx;
+    }
+}
+
+#ifdef KM_DUAL_GEMV
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+
+#ifndef KM_DUAL_GEMV_MIN_ROWS
+#define KM_DUAL_GEMV_MIN_ROWS 256
+#endif
+
+typedef struct {
+    const km_ft_t *ft;
+    int nblk, payload, levels, r0, r1;
+    uint32_t bits;
+    const int16_t *xq;
+    const int32_t *bsum;
+    float sx;
+    float *y;
+} pk_job_t;
+
+static pk_job_t s_job;
+static TaskHandle_t s_worker;
+static SemaphoreHandle_t s_done;
+static StaticTask_t s_worker_tcb;
+static StackType_t s_worker_stack[4096 / sizeof(StackType_t)];
+
+static void pk_worker(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        pk_rows_dispatch(s_job.ft, s_job.nblk, s_job.payload, s_job.bits, s_job.levels,
+                     s_job.xq, s_job.bsum, s_job.sx, s_job.r0, s_job.r1, s_job.y, 1);
+        xSemaphoreGive(s_done);
+    }
+}
+
+/* 返回 true 表示已经把 [0,n_rows) 全部算完（调用方做前半、core0 的 worker 做后半）。 */
+static bool pk_split_run(const km_ft_t *ft, int n_rows, int nblk, int payload, uint32_t bits,
+                         int levels, const int16_t *xq, const int32_t *bsum, float sx, float *y)
+{
+    if (n_rows < KM_DUAL_GEMV_MIN_ROWS) return false;
+    if (!s_worker) {
+        s_done = xSemaphoreCreateBinary();
+        if (!s_done) return false;
+        s_worker = xTaskCreateStaticPinnedToCore(pk_worker, "km_gemv1", sizeof(s_worker_stack),
+                                                 NULL, 5, s_worker_stack, &s_worker_tcb, 0);
+        if (!s_worker) return false;
+    }
+    int half = (n_rows / 2) & ~1;
+    if (half <= 0) return false;
+
+    s_job.ft = ft; s_job.nblk = nblk; s_job.payload = payload; s_job.bits = bits;
+    s_job.levels = levels; s_job.xq = xq; s_job.bsum = bsum; s_job.sx = sx; s_job.y = y;
+    s_job.r0 = half; s_job.r1 = n_rows;
+
+    (void)xSemaphoreTake(s_done, 0);          /* 清残留信号（正常不应有） */
+    xTaskNotifyGive(s_worker);
+    pk_rows_dispatch(ft, nblk, payload, bits, levels, xq, bsum, sx, 0, half, y, 0);
+    xSemaphoreTake(s_done, portMAX_DELAY);
+    return true;
+}
+#endif /* KM_DUAL_GEMV */
+
 static void pk_gemv(const km_ft_t *ft, int n_rows, int n_cols,
                     const float *x, float *y) {
-    static int16_t xq[8192];
+    KM_BENCH_T0();
+#ifdef KM_SLOW_BASELINE
+    for (int r = 0; r < n_rows; r++) y[r] = pk_dot_row_float(ft, n_cols, r, x);
+    KM_BENCH_ADD();
+    return;
+#endif
+#ifdef KM_ROWEXP_BASELINE
+    static float rowexp_buf[4096];
+    for (int r = 0; r < n_rows; r++) {
+        pk_row_get(ft, n_cols, r, rowexp_buf);
+        float s = 0.0f;
+        for (int j = 0; j < n_cols; j++) s += rowexp_buf[j] * x[j];
+        y[r] = s;
+    }
+    KM_BENCH_ADD();
+    return;
+#endif
+#ifdef KM_READONLY_BENCH
+    static volatile uint32_t ro_sink;
+    const uint32_t rbits = ft->pk_bits;
+    const int rpayload = pk_payload(rbits);
+    const int rnblk = (n_cols + 31) >> 5;
+    uint32_t racc = 0;
+    for (int r = 0; r < n_rows; r++) {
+        const uint8_t *rp = ft->pk + (size_t)r * (size_t)rnblk * (size_t)rpayload;
+        for (int b = 0; b < rnblk; b++) {
+            const uint8_t *blk = rp + (size_t)b * (size_t)rpayload;
+            for (int j = 0; j < rpayload; j++) racc += (uint32_t)blk[j];
+        }
+    }
+    ro_sink = racc;
+    for (int r = 0; r < n_rows; r++) y[r] = 0.0f;
+    KM_BENCH_ADD();
+    return;
+#endif
+    static int16_t xq[8192] __attribute__((aligned(16)));
     const uint32_t bits = ft->pk_bits;
     const int payload = pk_payload(bits);
     const int nblk = (n_cols + 31) >> 5;
@@ -337,21 +766,34 @@ static void pk_gemv(const km_ft_t *ft, int n_rows, int n_cols,
             }
             y[r] = acc;
         }
+        KM_BENCH_ADD();
         return;
     }
     float sx = 1.0f;
     pk_quant_x(x, n_cols, xq, &sx);
     const bool full_blocks = ((n_cols & 31) == 0);
-    for (int r = 0; r < n_rows; r++) {
-        const uint8_t *rp = ft->pk + (size_t)r * (size_t)nblk * (size_t)payload;
-        float acc = 0.0f;
-        if (full_blocks) {
-            for (int b = 0; b < nblk; b++) {
-                const uint8_t *blk = rp + (size_t)b * (size_t)payload;
-                float d = pk_scale(blk);
-                acc += d * (float)pk_blk_dot(blk + 2, bits, xq + (b << 5));
-            }
-        } else {
+    static int32_t bsum[256];
+    const int levels = pk_levels(bits);
+    if (full_blocks) {
+        for (int b = 0; b < nblk; b++) {
+            const int16_t *xp = xq + (b << 5);
+            int32_t s = 0;
+            for (int j = 0; j < 32; j++) s += xp[j];
+            bsum[b] = s;
+        }
+    }
+    if (full_blocks) {
+#ifdef KM_DUAL_GEMV
+        if (pk_split_run(ft, n_rows, nblk, payload, bits, levels, xq, bsum, sx, y)) {
+            KM_BENCH_ADD();
+            return;
+        }
+#endif
+        pk_rows_dispatch(ft, nblk, payload, bits, levels, xq, bsum, sx, 0, n_rows, y, 0);
+    } else {
+        for (int r = 0; r < n_rows; r++) {
+            const uint8_t *rp = ft->pk + (size_t)r * (size_t)nblk * (size_t)payload;
+            float acc = 0.0f;
             for (int b = 0; b < nblk; b++) {
                 const uint8_t *blk = rp + (size_t)b * (size_t)payload;
                 float d = pk_scale(blk);
@@ -364,13 +806,15 @@ static void pk_gemv(const km_ft_t *ft, int n_rows, int n_cols,
                     s += (float)pk_w(body, bits, j) * ((float)xq[base + j] / sx);
                 acc += d * s;
             }
+            y[r] = acc / sx;
         }
-        y[r] = acc / sx;
     }
+    KM_BENCH_ADD();
 }
 /* 打包权重单行点积（输出头 / 调试用）。 */
 static float pk_dot_row(const km_ft_t *ft, int n_cols, int row, const float *x) {
-    static int16_t xq[8192];
+    KM_BENCH_T0();
+    static int16_t xq[8192] __attribute__((aligned(16)));
     const uint32_t bits = ft->pk_bits;
     const int payload = pk_payload(bits);
     const int nblk = (n_cols + 31) >> 5;
@@ -389,6 +833,7 @@ static float pk_dot_row(const km_ft_t *ft, int n_cols, int row, const float *x) 
                 s += (float)pk_w(body, bits, j) * x[base + j];
             acc += d * s;
         }
+        KM_BENCH_ADD();
         return acc;
     }
     float sx = 1.0f;
@@ -399,6 +844,7 @@ static float pk_dot_row(const km_ft_t *ft, int n_cols, int row, const float *x) 
         float d = pk_scale(blk);
         acc += d * (float)pk_blk_dot(blk + 2, bits, xq + (b << 5));
     }
+    KM_BENCH_ADD();
     return acc / sx;
 }
 
@@ -503,9 +949,32 @@ size_t km_scratch_bytes(const km_arch_t *a) {
     return fbytes + (size_t)xq_n * sizeof(int16_t);
 }
 
+/* fp32 -> fp16 (round-to-nearest-even, enough for K/V cache). */
+static inline uint16_t km_f32_to_f16_bits(float f) {
+    uint32_t x; memcpy(&x, &f, sizeof(x));
+    uint32_t sign = (x >> 16) & 0x8000u;
+    uint32_t mant = x & 0x007FFFFFu;
+    int32_t exp = (int32_t)((x >> 23) & 0xFFu) - 127;
+    if (exp > 15) return (uint16_t)(sign | 0x7C00u);
+    if (exp < -24) return (uint16_t)sign;
+    if (exp < -14) {
+        mant |= 0x00800000u;
+        uint32_t shift = (uint32_t)(-14 - exp);
+        mant >>= shift;
+        return (uint16_t)(sign | (mant >> 13));
+    }
+    uint32_t e = (uint32_t)(exp + 15);
+    return (uint16_t)(sign | (e << 10) | (mant >> 13));
+}
 size_t km_state_bytes(const km_arch_t *a, uint32_t n_ctx) {
     size_t kv = (size_t)a->n_layers * n_ctx * a->n_kv_heads * a->head_dim;
+#ifdef KM_KV_FP32
     return kv * 2 * sizeof(float) + km_scratch_bytes(a);
+#else
+    /* KM_FP16_KV: K/V caches are stored as fp16 (2 B) to double the context at the
+     * same PSRAM budget. Dense decode converts on read/write. */
+    return kv * 2 * sizeof(uint16_t) + km_scratch_bytes(a);
+#endif
 }
 
 void km_state_init(km_state_t *st, const km_arch_t *a, uint32_t n_ctx,
@@ -516,8 +985,13 @@ void km_state_init(km_state_t *st, const km_arch_t *a, uint32_t n_ctx,
     st->scratch = scratch;
     st->pos = 0;
     size_t kv = (size_t)a->n_layers * n_ctx * a->n_kv_heads * a->head_dim;
+#ifdef KM_KV_FP32
     memset(k_cache, 0, kv * sizeof(float));
     memset(v_cache, 0, kv * sizeof(float));
+#else
+    memset(k_cache, 0, kv * sizeof(uint16_t));
+    memset(v_cache, 0, kv * sizeof(uint16_t));
+#endif
     /* 清零工作区：其中对齐 padding 区此后不会被写入（rms_norm/gemv 只写逻辑长度），
      * 保持为 0 才能让 GEMV 的尾部整块读取保持数值正确。 */
     memset(scratch, 0, km_scratch_bytes(a));
@@ -661,10 +1135,16 @@ int km_decode_step(const km_model_t *m, const km_fast_t *f, km_state_t *st,
         rope_apply(q, nh, hd, (int)pos, a->rope_theta);
         rope_apply(kk, nkv, hd, (int)pos, a->rope_theta);
 
+#ifdef KM_KV_FP32
         float *kc = st->k_cache + ((size_t)L * st->n_ctx + pos) * kvw;
         float *vc = st->v_cache + ((size_t)L * st->n_ctx + pos) * kvw;
         memcpy(kc, kk, sizeof(float) * kvw);
         memcpy(vc, vv, sizeof(float) * kvw);
+#else
+        uint16_t *kc = (uint16_t *)st->k_cache + ((size_t)L * st->n_ctx + pos) * kvw;
+        uint16_t *vc = (uint16_t *)st->v_cache + ((size_t)L * st->n_ctx + pos) * kvw;
+        for (int d = 0; d < kvw; d++) { kc[d] = km_f32_to_f16_bits(kk[d]); vc[d] = km_f32_to_f16_bits(vv[d]); }
+#endif
 
         const float scale = 1.0f / sqrtf((float)hd);
         const uint32_t npos = pos + 1;
@@ -673,9 +1153,15 @@ int km_decode_step(const km_model_t *m, const km_fast_t *f, km_state_t *st,
             const int kvh = hh / kv_rep;
             float mx = -1e30f;
             for (uint32_t t = 0; t < npos; t++) {
+#ifdef KM_KV_FP32
                 const float *kt = st->k_cache + ((size_t)L * st->n_ctx + t) * kvw + (size_t)kvh * hd;
                 float s = 0.0f;
                 for (int d = 0; d < hd; d++) s += qh[d] * kt[d];
+#else
+                const uint16_t *kt = (const uint16_t *)st->k_cache + ((size_t)L * st->n_ctx + t) * kvw + (size_t)kvh * hd;
+                float s = 0.0f;
+                for (int d = 0; d < hd; d++) s += qh[d] * km_f16_to_f32(kt[d]);
+#endif
                 s *= scale;
                 if (s > mx) mx = s;
             }
@@ -683,13 +1169,24 @@ int km_decode_step(const km_model_t *m, const km_fast_t *f, km_state_t *st,
             float *oph = ao + (size_t)hh * hd;
             for (int d = 0; d < hd; d++) oph[d] = 0.0f;
             for (uint32_t t = 0; t < npos; t++) {
+#ifdef KM_KV_FP32
                 const float *kt = st->k_cache + ((size_t)L * st->n_ctx + t) * kvw + (size_t)kvh * hd;
                 float s = 0.0f;
                 for (int d = 0; d < hd; d++) s += qh[d] * kt[d];
+#else
+                const uint16_t *kt = (const uint16_t *)st->k_cache + ((size_t)L * st->n_ctx + t) * kvw + (size_t)kvh * hd;
+                float s = 0.0f;
+                for (int d = 0; d < hd; d++) s += qh[d] * km_f16_to_f32(kt[d]);
+#endif
                 s = expf(s * scale - mx);
                 sum += s;
+#ifdef KM_KV_FP32
                 const float *vt = st->v_cache + ((size_t)L * st->n_ctx + t) * kvw + (size_t)kvh * hd;
                 for (int d = 0; d < hd; d++) oph[d] += s * vt[d];
+#else
+                const uint16_t *vt = (const uint16_t *)st->v_cache + ((size_t)L * st->n_ctx + t) * kvw + (size_t)kvh * hd;
+                for (int d = 0; d < hd; d++) oph[d] += s * km_f16_to_f32(vt[d]);
+#endif
             }
             float inv = 1.0f / sum;
             for (int d = 0; d < hd; d++) oph[d] *= inv;
@@ -829,12 +1326,44 @@ int km_decode_step(const km_model_t *m, const km_fast_t *f, km_state_t *st,
             oh = &f->t[idx];
         }
         if (oh->pk) {
-            /* 打包直读输出头：逐 vocab 行现场反量化点积（fp32） */
+            /* 打包直读输出头：激活只量化一次 + 块和预计算，再逐 vocab 行点积 */
+            static int16_t xqo[8192];
+            static int32_t bsumo[256];
+            float sxo = 1.0f;
+            pk_quant_x(h, dim, xqo, &sxo);
+            const int nblk_o = (dim + 31) >> 5;
+            const int levels_o = pk_levels(oh->pk_bits);
+            for (int b = 0; b < nblk_o; b++) {
+                const int16_t *xp = xqo + (b << 5);
+                int32_t s = 0;
+                for (int j = 0; j < 32; j++) s += xp[j];
+                bsumo[b] = s;
+            }
+            (void)levels_o;
             for (int v = 0; v < vocab; v++) {
-                float acc = pk_dot_row(oh, dim, v, h);
+#ifdef KM_READONLY_BENCH
+                static volatile uint32_t ro_head_sink;
+                uint32_t racc = 0;
+                { const int rp_payload = (oh->pk_bits == 4 ? 18 : (oh->pk_bits == 3 ? 14 : 10));
+                  const uint8_t *rp = (const uint8_t *)oh->pk + (size_t)v * (size_t)nblk_o * (size_t)rp_payload;
+                  for (int b = 0; b < nblk_o; b++) { const uint8_t *blk = rp + (size_t)b * (size_t)rp_payload;
+                    for (int j = 0; j < rp_payload; j++) racc += (uint32_t)blk[j]; } }
+                ro_head_sink = racc;
+                float acc = 0.0f;
+#elif defined(KM_ROWEXP_BASELINE)
+                static float rowexp_rb[4096];
+                pk_row_get(oh, dim, v, rowexp_rb);
+                float acc = 0.0f;
+                for (int j = 0; j < dim; j++) acc += rowexp_rb[j] * h[j];
+#elif defined(KM_SLOW_BASELINE)
+                float acc = pk_dot_row_float(oh, dim, v, h);
+#else
+                float acc = pk_dot_row_pre(oh, dim, v, xqo, bsumo, sxo);
+#endif
 #if REP_PENALTY
                 acc = rep_apply(acc, v);
 #endif
+                KM_CE_ACC(acc, v);
                 if (acc > best) { best = acc; best_id = v; }
                 if (topk > 0 && acc > out_vals[topk - 1]) {
                     int j = topk - 1;
@@ -871,6 +1400,7 @@ int km_decode_step(const km_model_t *m, const km_fast_t *f, km_state_t *st,
 #if REP_PENALTY
             acc = rep_apply(acc, v);
 #endif
+            KM_CE_ACC(acc, v);
             if (acc > best) { best = acc; best_id = v; }
             if (topk > 0 && acc > out_vals[topk - 1]) {
                 int j = topk - 1;
@@ -1505,10 +2035,16 @@ int km_decode_step_stream(const km_model_t *m, km_state_t *st,
         rope_apply(q, nh, hd, (int)pos, a->rope_theta);
         rope_apply(kk, nkv, hd, (int)pos, a->rope_theta);
 
+#ifdef KM_KV_FP32
         float *kc = st->k_cache + ((size_t)L * st->n_ctx + pos) * kvw;
         float *vc = st->v_cache + ((size_t)L * st->n_ctx + pos) * kvw;
         memcpy(kc, kk, sizeof(float) * kvw);
         memcpy(vc, vv, sizeof(float) * kvw);
+#else
+        uint16_t *kc = (uint16_t *)st->k_cache + ((size_t)L * st->n_ctx + pos) * kvw;
+        uint16_t *vc = (uint16_t *)st->v_cache + ((size_t)L * st->n_ctx + pos) * kvw;
+        for (int d = 0; d < kvw; d++) { kc[d] = km_f32_to_f16_bits(kk[d]); vc[d] = km_f32_to_f16_bits(vv[d]); }
+#endif
 
         const float scale = 1.0f / sqrtf((float)hd);
         const uint32_t npos = pos + 1;
@@ -1517,9 +2053,15 @@ int km_decode_step_stream(const km_model_t *m, km_state_t *st,
             const int kvh = hh / kv_rep;
             float mx = -1e30f;
             for (uint32_t t = 0; t < npos; t++) {
+#ifdef KM_KV_FP32
                 const float *kt = st->k_cache + ((size_t)L * st->n_ctx + t) * kvw + (size_t)kvh * hd;
                 float s = 0.0f;
                 for (int d = 0; d < hd; d++) s += qh[d] * kt[d];
+#else
+                const uint16_t *kt = (const uint16_t *)st->k_cache + ((size_t)L * st->n_ctx + t) * kvw + (size_t)kvh * hd;
+                float s = 0.0f;
+                for (int d = 0; d < hd; d++) s += qh[d] * km_f16_to_f32(kt[d]);
+#endif
                 s *= scale;
                 if (s > mx) mx = s;
             }
@@ -1527,13 +2069,24 @@ int km_decode_step_stream(const km_model_t *m, km_state_t *st,
             float *oph = ao + (size_t)hh * hd;
             for (int d = 0; d < hd; d++) oph[d] = 0.0f;
             for (uint32_t t = 0; t < npos; t++) {
+#ifdef KM_KV_FP32
                 const float *kt = st->k_cache + ((size_t)L * st->n_ctx + t) * kvw + (size_t)kvh * hd;
                 float s = 0.0f;
                 for (int d = 0; d < hd; d++) s += qh[d] * kt[d];
+#else
+                const uint16_t *kt = (const uint16_t *)st->k_cache + ((size_t)L * st->n_ctx + t) * kvw + (size_t)kvh * hd;
+                float s = 0.0f;
+                for (int d = 0; d < hd; d++) s += qh[d] * km_f16_to_f32(kt[d]);
+#endif
                 s = expf(s * scale - mx);
                 sum += s;
+#ifdef KM_KV_FP32
                 const float *vt = st->v_cache + ((size_t)L * st->n_ctx + t) * kvw + (size_t)kvh * hd;
                 for (int d = 0; d < hd; d++) oph[d] += s * vt[d];
+#else
+                const uint16_t *vt = (const uint16_t *)st->v_cache + ((size_t)L * st->n_ctx + t) * kvw + (size_t)kvh * hd;
+                for (int d = 0; d < hd; d++) oph[d] += s * km_f16_to_f32(vt[d]);
+#endif
             }
             float inv = 1.0f / sum;
             for (int d = 0; d < hd; d++) oph[d] *= inv;

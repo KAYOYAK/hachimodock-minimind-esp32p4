@@ -1,7 +1,93 @@
+option(KM_BENCH "Enable GEMV cycle instrumentation" OFF)
+option(KM_CE_PROBE "Enable lm_head cross-entropy probe" OFF)
+option(KM_MEASURE "Measurement firmware: serial bench/ppl/rules/replace" OFF)
+option(KM_SLOW_BASELINE "Slow per-weight float dequant baseline" OFF)
+option(KM_ROWEXP_BASELINE "Row-expanded fp32 baseline" OFF)
+option(KM_READONLY_BENCH "Read-only packed-weight bandwidth test" OFF)
+option(KM_KV_FP32 "FP32 K/V cache (control experiment)" OFF)
+option(KM_SD_PROBE "Boot-time SD read diagnostics (bypasses nothing; measures paths)" OFF)
+option(KM_MEASURE_PET "Measurement firmware that also runs the pet stack" OFF)
+option(KM_PIE_PIPELINE "Software-pipelined unpack/dot on core1" OFF)
+option(KM_PIE_NOUNPACK "MEASUREMENT ONLY: skip the unpack loop to time its share" OFF)
+option(KM_PIE_GEMV "Use the PIE int8xint16 dot kernel inside the packed GEMV (default ON; -NoPie disables)" ON)
+option(KM_STACK_USAGE "Emit -fstack-usage .su files for the app component" OFF)
+option(KM_SD_FAST_READ "64 KiB stdio buffer for the model load (OFF = paper-era 1 KiB)" ON)
+option(KM_DUAL_GEMV "Split packed GEMV rows across both cores (default ON; -NoDual disables)" ON)
+
 idf_component_register(
-    SRCS "app_main.c" "tokenizer.c" "kmcu_wrapper.c" "pie_scalar.c" "pet_host.c"
+    SRCS "app_main.c" "tokenizer.c" "kmcu_wrapper.c" "bsp_atk_p4.c" "pie_dotprod.S" "pet_host.c" "telemetry.c"
     INCLUDE_DIRS "." "../../firmware/main"
     REQUIRES freertos esp_timer esp_psram sdmmc esp_driver_sdmmc vfs fatfs
              esp_driver_uart esp_driver_gpio esp_driver_usb_serial_jtag
-             esp_system log heap
+             esp_system log heap esp_hw_support esp_driver_dma espcoredump
 )
+
+if (KM_BENCH)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE KM_BENCH)
+endif()
+if (KM_CE_PROBE)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE KM_CE_PROBE)
+endif()
+if (KM_MEASURE)
+    # 分配计数器：统计运行期 malloc/calloc/realloc/free 与 heap_caps_* 的调用次数
+    target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=malloc" "-Wl,--wrap=calloc" "-Wl,--wrap=realloc" "-Wl,--wrap=free" "-Wl,--wrap=heap_caps_malloc" "-Wl,--wrap=heap_caps_calloc" "-Wl,--wrap=heap_caps_free")
+endif()
+if (KM_MEASURE)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE KM_MEASURE KM_BENCH KM_CE_PROBE)
+endif()
+if (KM_SLOW_BASELINE)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE KM_SLOW_BASELINE)
+endif()
+if (KM_ROWEXP_BASELINE)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE KM_ROWEXP_BASELINE)
+endif()
+if (KM_READONLY_BENCH)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE KM_READONLY_BENCH)
+endif()
+if (KM_KV_FP32)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE KM_KV_FP32)
+endif()
+if (KM_SD_PROBE)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE KM_SD_PROBE)
+endif()
+if (KM_MEASURE_PET)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE KM_MEASURE_PET)
+endif()
+if (KM_PIE_PIPELINE)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE KM_PIE_PIPELINE)
+endif()
+if (KM_PIE_NOUNPACK)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE KM_PIE_NOUNPACK)
+endif()
+if (KM_PIE_GEMV)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE KM_PIE_GEMV)
+endif()
+if (KM_STACK_USAGE)
+    target_compile_options(${COMPONENT_LIB} PRIVATE -fstack-usage)
+endif()
+if (KM_SD_FAST_READ)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE KM_SD_FAST_READ)
+endif()
+if (KM_DUAL_GEMV)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE KM_DUAL_GEMV)
+endif()
+if (KM_CTX_OVERRIDE)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE KM_CTX_OVERRIDE=${KM_CTX_OVERRIDE})
+endif()
+
+# Hardware measurement (docs/O2-O3-EXPERIMENT.md): -O3 is 3.16% SLOWER on this
+# kernel and 6.1% larger, so the sdkconfig optimization (-O2) is the default and
+# the -O3 override is opt-in via -DKM_NO_O3=OFF (tools\build_firmware.ps1 -O3).
+option(KM_KMCU_O3 "Compile only the kmcu kernel translation unit with -O3 (default ON; -NoKmcO3 disables)" ON)
+option(KM_NO_O3 "Use the sdkconfig optimization (-O2) instead of the -O3 override" ON)
+if (KM_KMCU_O3)
+    set_source_files_properties(kmcu_wrapper.c PROPERTIES COMPILE_OPTIONS "-O3")
+endif()
+if (NOT KM_NO_O3)
+    target_compile_options(${COMPONENT_LIB} PRIVATE -O3)
+endif()
+
+# 可观测性：给 FreeRTOS 组件注入 trace 宏，统计上下文切换次数（不改内核源码）
+idf_component_get_property(km_freertos_lib freertos COMPONENT_LIB)
+target_compile_options(${km_freertos_lib} PRIVATE
+    "$<$<COMPILE_LANGUAGE:C>:-include${CMAKE_CURRENT_LIST_DIR}/km_trace.h>")
